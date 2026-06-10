@@ -20,13 +20,16 @@ API = "https://www.googleapis.com/calendar/v3/calendars/{cal}/events"
 
 def _to_google_body(spec: dict) -> dict:
     """Map our event spec to the Google Calendar API event resource."""
-    return {
+    body = {
         "summary": spec["summary"],
         "description": spec.get("description", ""),
         "colorId": spec.get("colorId"),
         "start": {"dateTime": spec["startTime"], "timeZone": spec["timeZone"]},
         "end": {"dateTime": spec["endTime"], "timeZone": spec["timeZone"]},
     }
+    if spec.get("reminders"):
+        body["reminders"] = {"useDefault": False, "overrides": spec["reminders"]}
+    return body
 
 
 def push_events(specs: list[dict], token: str | None = None) -> dict:

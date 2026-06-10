@@ -18,6 +18,7 @@ class Project:
     urgent: bool = True
     note: str = ""
     preferred_tool: Optional[str] = None
+    reflection: dict = field(default_factory=dict)
 
     # filled by the agents downstream
     tool: Optional[str] = None

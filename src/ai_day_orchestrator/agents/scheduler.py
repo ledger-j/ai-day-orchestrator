@@ -29,9 +29,15 @@ def _block_end_min(hours: str) -> int:
 class SchedulerRouter:
     name = "Scheduler / Router"
 
-    def __init__(self, blocks: list[dict], daily_budget_k: float):
+    def __init__(self, blocks: list[dict], daily_budget_k: float, breaks: dict | None = None):
         self.blocks = blocks
         self.daily_budget_k = daily_budget_k
+        b = breaks or {}
+        self.focus_factor = b.get("focus_factor_min_per_k", 0.8)
+        self.focus_cap = b.get("focus_session_cap_min", 100)
+        self.buffer_min = b.get("buffer_min", 10)
+        self.refill_min = b.get("refill_min", 20)
+        self.min_chunk_k = b.get("min_chunk_k", 40)
 
     def run(self, projects: list[Project]) -> dict:
         funded = [p for p in projects if not p.deferred]
@@ -94,6 +100,10 @@ class SchedulerRouter:
                 if room <= 0:
                     continue
                 take = min(remaining, room)
+                # do not carve a tiny fragment into a block, it overflows the hours and
+                # fragments the work; skip unless this block can finish the project
+                if take < self.min_chunk_k and remaining > room:
+                    continue
                 assign(p, block, take, "work")
                 remaining -= take
             if remaining > 0.5:
@@ -109,39 +119,57 @@ class SchedulerRouter:
             else:
                 place_split(p, peak_blocks + claude_blocks)  # cheap work, peak first then golden
 
-        # Pass 2, lay out clock times within each block, proportional to tokens so slots
-        # never overflow the block hours and never overlap. The US peak block reserves
-        # its first 30 minutes for the opening meditation break.
+        # Pass 2, lay out realistic clock times. Each project becomes one or more focus
+        # sessions capped at focus_cap minutes, with a short buffer between sessions of the
+        # same project and a longer Refill-Charge break between different projects. The US
+        # peak block reserves its first 30 minutes for the opening meditation.
+        import math
         slots: list[Slot] = []
+
+        def add(pid, title, tool, block, win, start, end, tok, ceff, kind):
+            slots.append(Slot(project_id=pid, title=title, tool=tool, block_id=block,
+                              window=win, start=_hm(start), end=_hm(end),
+                              tokens_k=round(tok, 1), c_eff=round(ceff, 4), kind=kind))
+
         for block in self.blocks:
             items = [a for a in assignments if a["block"]["id"] == block["id"]]
             if not items:
                 continue
-            bstart, bend = _block_start_min(block["hours"]), _block_end_min(block["hours"])
-            offset = 30 if block["window"] == "C" else 0
-            is_batch = block["window"] == "D"
-            avail = max(30, bend - bstart - offset)
-            total = sum(a["tokens"] for a in items) or 1.0
-            cur = bstart + offset
+            bid, win = block["id"], block["window"]
+            bstart = _block_start_min(block["hours"])
+            is_batch = win == "D"
+            cur = bstart + (30 if win == "C" else 0)
+            prev_pid = None
             for a in items:
                 p, tok = a["p"], a["tokens"]
                 if is_batch:
-                    dur = max(20, min(180, int(tok * 1.2)))   # overnight batch, may run long
-                else:
-                    dur = max(15, round(avail * tok / total))
-                start, end = cur, cur + dur
-                cur = end
-                frac = tok / p.t_k if p.t_k else 1.0
-                slots.append(Slot(
-                    project_id=p.id, title=p.title, tool=p.tool, block_id=block["id"],
-                    window=block["window"], start=_hm(start), end=_hm(end),
-                    tokens_k=round(tok, 1), c_eff=round(p.c_eff * frac, 4), kind=a["kind"]))
+                    add(p.id, p.title, p.tool, bid, win, cur, cur + max(20, min(150, int(tok))),
+                        tok, p.c_eff * (tok / p.t_k if p.t_k else 1), a["kind"])
+                    cur += max(20, min(150, int(tok)))
+                    prev_pid = p.id
+                    continue
+                if prev_pid is not None:
+                    if p.id != prev_pid:
+                        add("REFILL", "Refill-Charge break", "-", bid, win, cur,
+                            cur + self.refill_min, 0, 0, "refill")
+                        cur += self.refill_min
+                    else:
+                        cur += self.buffer_min   # buffer left as a gap, noted in the task body
+                raw = max(30, round(tok * self.focus_factor))
+                nsess = max(1, math.ceil(raw / self.focus_cap))
+                each = max(20, round(raw / nsess))
+                for s in range(nsess):
+                    if s > 0:
+                        cur += self.buffer_min
+                    label = p.title if nsess == 1 else f"{p.title} ({s + 1}/{nsess})"
+                    add(p.id, label, p.tool, bid, win, cur, cur + each,
+                        tok / nsess, p.c_eff * (tok / p.t_k if p.t_k else 1) / nsess, a["kind"])
+                    cur += each
+                prev_pid = p.id
 
         # meditation breaks on the US peak edges
-        slots.append(Slot("MED1", "Meditation, peak start edge", "-", 3, "C",
-                          "15:00", "15:30", 0, 0, kind="meditation"))
-        slots.append(Slot("MED2", "Meditation, peak tail edge", "-", 3, "C",
-                          "20:00", "20:30", 0, 0, kind="meditation"))
+        add("MED1", "Meditation, peak start edge", "-", 3, "C", 15 * 60, 15 * 60 + 30, 0, 0, "meditation")
+        add("MED2", "Meditation, peak tail edge", "-", 3, "C", 20 * 60, 20 * 60 + 30, 0, 0, "meditation")
         slots.sort(key=lambda s: (s.start, s.block_id))
 
         deferred = [p for p in projects if p.deferred]

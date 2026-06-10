@@ -36,6 +36,7 @@ class InputSynergyExpert:
                 token_budget_limit_k=p.get("token_budget_limit_k"),
                 depends_on=p.get("depends_on", []), urgent=p.get("urgent", True),
                 note=p.get("note", ""), preferred_tool=p.get("preferred_tool"),
+                reflection=p.get("reflection", {}),
             )
             proj.tool = route(proj.type, proj.preferred_tool)
             proj.t_k = proj.t_in_k + proj.t_out_k

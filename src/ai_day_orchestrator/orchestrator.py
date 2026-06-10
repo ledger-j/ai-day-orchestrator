@@ -27,7 +27,7 @@ def run_pipeline(config: dict, out_dir: str, date: str,
     report["agents"].append({"agent": a2.name, "pool_summary": r2["summary"]})
 
     # 5 Scheduler / Router (run before memory and excel so deferral status is known)
-    a5 = SchedulerRouter(config["blocks"], daily)
+    a5 = SchedulerRouter(config["blocks"], daily, breaks=config.get("breaks"))
     r5 = a5.run(projects)
     slots = r5["slots"]
     deferred_ids = [p.id for p in r5["deferred"]]
@@ -52,10 +52,13 @@ def run_pipeline(config: dict, out_dir: str, date: str,
     report["agents"].append({"agent": a4.name, "path": r4.get("path")})
 
     # 6 Calendar Planner
+    project_index = {p.id: {"reflection": p.reflection, "ter": p.ter, "note": p.note}
+                     for p in projects}
     a6 = CalendarPlanner(ics_path=os.path.join(out_dir, "day_plan.ics"),
                          json_path=os.path.join(out_dir, "calendar_events.json"),
                          tz=config.get("timezone", "Europe/Berlin"),
-                         calendar_id=calendar_id, push=push)
+                         calendar_id=calendar_id, push=push,
+                         project_index=project_index, breaks=config.get("breaks"))
     r6 = a6.run(slots, date)
     report["agents"].append({"agent": a6.name, **r6})
 
