@@ -1,0 +1,149 @@
+"""Agent 5, Scheduler / Router.
+
+Places projects into 5 hour blocks. Claude work goes into the golden window first,
+cheap model work fills the US peak, dependencies and Low priority not urgent projects
+are deferred, and when the day runs over the token budget the lowest TER project is
+shaved. Emits an ordered list of Slot objects with start and end times.
+"""
+from __future__ import annotations
+from ..models import Project, Slot
+from ..routing import is_claude
+
+IMP_RANK = {"High": 0, "Medium": 1, "Low": 2}
+
+
+def _hm(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def _block_start_min(hours: str) -> int:
+    h, m = hours.split("-")[0].split(":")
+    return int(h) * 60 + int(m)
+
+
+def _block_end_min(hours: str) -> int:
+    h, m = hours.split("-")[1].split(":")
+    return int(h) * 60 + int(m)
+
+
+class SchedulerRouter:
+    name = "Scheduler / Router"
+
+    def __init__(self, blocks: list[dict], daily_budget_k: float):
+        self.blocks = blocks
+        self.daily_budget_k = daily_budget_k
+
+    def run(self, projects: list[Project]) -> dict:
+        funded = [p for p in projects if not p.deferred]
+
+        # defer Low priority not urgent, and anything with an unmet dependency
+        done_ids: set[str] = set()
+        order = sorted(funded, key=lambda p: (IMP_RANK.get(p.importance, 3), -p.ter))
+        scheduled: list[Project] = []
+        for p in order:
+            if p.importance == "Low" and not p.urgent:
+                p.deferred = True
+                p.defer_reason = "Low priority and not currently urgent"
+                continue
+            unmet = [d for d in p.depends_on if d not in {q.id for q in order if not q.deferred}]
+            if any(d for d in p.depends_on if d not in [q.id for q in scheduled]) and p.depends_on:
+                # dependency must be scheduled earlier; if it is deferred, defer this too
+                dep_deferred = any(d for d in p.depends_on
+                                   if any(q.id == d and q.deferred for q in projects))
+                if dep_deferred:
+                    p.deferred = True
+                    p.defer_reason = f"depends on deferred {p.depends_on}"
+                    continue
+            scheduled.append(p)
+
+        # peak shaving over the daily budget, drop lowest TER first into batch
+        total = sum(p.t_k for p in scheduled)
+        shaved: list[Project] = []
+        for p in sorted(scheduled, key=lambda x: x.ter):
+            if total <= self.daily_budget_k:
+                break
+            if is_claude(p.tool):
+                continue  # never shave the scarce golden work first
+            shaved.append(p)
+            total -= p.t_k
+        for p in shaved:
+            p.defer_reason = (f"day over {self.daily_budget_k:.0f}k, lowest TER "
+                              f"{p.ter:.1f}, batched to late block")
+
+        # assign blocks: claude into golden (window A then B), cheap into peak, shaved into D
+        claude_blocks = [b for b in self.blocks if b["window"] in ("A", "B")]
+        peak_blocks = [b for b in self.blocks if b["window"] == "C"]
+        late_block = next((b for b in self.blocks if b["window"] == "D"), self.blocks[-1])
+
+        # Pass 1, assign token chunks to blocks respecting each block budget.
+        used_k = {b["id"]: 0.0 for b in self.blocks}
+        assignments: list[dict] = []   # {p, block, tokens, kind}
+
+        def assign(p: Project, block: dict, tokens_k: float, kind: str):
+            used_k[block["id"]] += tokens_k
+            assignments.append({"p": p, "block": block, "tokens": tokens_k, "kind": kind})
+
+        def place_split(p: Project, eligible: list[dict]):
+            """Pack a project across eligible blocks, respecting each block budget.
+            Tokens that do not fit go to the late batch block."""
+            remaining = p.t_k
+            for block in eligible:
+                if remaining <= 0:
+                    break
+                room = block["budget_k"] - used_k[block["id"]]
+                if room <= 0:
+                    continue
+                take = min(remaining, room)
+                assign(p, block, take, "work")
+                remaining -= take
+            if remaining > 0.5:
+                assign(p, late_block, remaining, "batch")
+                note = f"{remaining:.0f}k over golden capacity, batched off peak"
+                p.defer_reason = (p.defer_reason + "; " + note) if p.defer_reason else note
+
+        for p in scheduled:
+            if p in shaved:
+                assign(p, late_block, p.t_k, "batch")
+            elif is_claude(p.tool):
+                place_split(p, claude_blocks)               # claude only in the golden window
+            else:
+                place_split(p, peak_blocks + claude_blocks)  # cheap work, peak first then golden
+
+        # Pass 2, lay out clock times within each block, proportional to tokens so slots
+        # never overflow the block hours and never overlap. The US peak block reserves
+        # its first 30 minutes for the opening meditation break.
+        slots: list[Slot] = []
+        for block in self.blocks:
+            items = [a for a in assignments if a["block"]["id"] == block["id"]]
+            if not items:
+                continue
+            bstart, bend = _block_start_min(block["hours"]), _block_end_min(block["hours"])
+            offset = 30 if block["window"] == "C" else 0
+            is_batch = block["window"] == "D"
+            avail = max(30, bend - bstart - offset)
+            total = sum(a["tokens"] for a in items) or 1.0
+            cur = bstart + offset
+            for a in items:
+                p, tok = a["p"], a["tokens"]
+                if is_batch:
+                    dur = max(20, min(180, int(tok * 1.2)))   # overnight batch, may run long
+                else:
+                    dur = max(15, round(avail * tok / total))
+                start, end = cur, cur + dur
+                cur = end
+                frac = tok / p.t_k if p.t_k else 1.0
+                slots.append(Slot(
+                    project_id=p.id, title=p.title, tool=p.tool, block_id=block["id"],
+                    window=block["window"], start=_hm(start), end=_hm(end),
+                    tokens_k=round(tok, 1), c_eff=round(p.c_eff * frac, 4), kind=a["kind"]))
+
+        # meditation breaks on the US peak edges
+        slots.append(Slot("MED1", "Meditation, peak start edge", "-", 3, "C",
+                          "15:00", "15:30", 0, 0, kind="meditation"))
+        slots.append(Slot("MED2", "Meditation, peak tail edge", "-", 3, "C",
+                          "20:00", "20:30", 0, 0, kind="meditation"))
+        slots.sort(key=lambda s: (s.start, s.block_id))
+
+        deferred = [p for p in projects if p.deferred]
+        return {"projects": projects, "slots": slots, "scheduled": scheduled,
+                "deferred": deferred, "shaved": shaved}

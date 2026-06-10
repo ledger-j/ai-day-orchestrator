@@ -1,0 +1,24 @@
+# build artefacts
+build/
+*.xlsx
+*.ics
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+.venv/
+venv/
+env/
+
+# os / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# secrets
+.env
+*.local.json
