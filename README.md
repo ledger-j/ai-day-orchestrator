@@ -40,9 +40,24 @@ python -m ai_day_orchestrator.cli --config config/projects.example.json --date 2
 
 Outputs land in `build/`.
 
+## Live calendar push
+
+Agent 6 can post straight to Google Calendar. Set an OAuth access token with the Calendar
+scope and pass `--push`:
+
+```bash
+export GOOGLE_CALENDAR_TOKEN=ya29...
+python -m ai_day_orchestrator.cli --config config/projects.example.json \
+  --date 2026-06-11 --calendar-id you@gmail.com --push
+```
+
+Without a token the planner stays in dry run and writes only the ICS and JSON. A host that
+already holds the user's auth, for example Claude with a Calendar connector, can post the
+same `calendar_events.json` specs directly.
+
 ## Roadmap
 
-- wire agents 6 and 7 to the live Google Calendar API or an MCP server
 - let the Financial Engineer pull `prices.md` from a remote source of truth
 - add a web UI over the JSON plan
 - per agent LLM backends so each agent can be a real model call, not just deterministic logic
+- richer dependency graph scheduling across multiple days
